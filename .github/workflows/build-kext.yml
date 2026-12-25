@@ -1,0 +1,103 @@
+name: Build HWPRequestFix kext
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Intel macOS runner
+        required: true
+        default: macos-26-intel
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-15-intel
+      verify_kernel:
+        description: Verify runner kernel hook signatures (disable only if your target macOS build differs)
+        required: true
+        default: true
+        type: boolean
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build x86_64 kext
+    # x86_64 kexts require a native Intel runner; macos-latest is Apple Silicon.
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'macos-26-intel' }}
+    env:
+      MAC_KERNEL_SDK: ${{ github.workspace }}/MacKernelSDK
+      # Lilu's Headers/ and Library/plugin_start.cpp live under its Lilu/ subdirectory.
+      LILU_SOURCE_DIR: ${{ github.workspace }}/Lilu/Lilu
+      HWP_LILU_BINARY: ${{ github.workspace }}/LiluRelease/Lilu.kext/Contents/MacOS/Lilu
+    steps:
+      - name: Checkout HWPRequestFix
+        uses: actions/checkout@v4
+
+      - name: Checkout MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: MacKernelSDK
+
+      - name: Checkout Lilu 1.7.2 sources
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/Lilu
+          ref: 1.7.2
+          path: Lilu
+
+      - name: Download Lilu 1.7.2 release binary
+        run: |
+          mkdir -p LiluRelease
+          curl -fL --retry 3 -o LiluRelease/Lilu.zip \
+            https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-RELEASE.zip
+          unzip -q LiluRelease/Lilu.zip -d LiluRelease
+          test -f "$HWP_LILU_BINARY"
+
+      - name: Show runner toolchain and kernel paths
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          ruby --version
+          ls -l /System/Library/Kernels/kernel \
+                /System/Library/KernelCollections/BootKernelExtensions.kc || true
+
+      - name: Build and run offline tests
+        env:
+          HWP_SKIP_KERNEL_VERIFY: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_kernel == false && '1' || '0' }}
+          # GitHub-hosted runners are not 13900HX/13950HX machines.
+          HWP_SKIP_LIVE_CPUID: "1"
+        run: bash build.sh
+
+      - name: Verify x86_64 slice
+        run: |
+          file Build/HWPRequestFix.kext/Contents/MacOS/HWPRequestFix
+          lipo -archs Build/HWPRequestFix.kext/Contents/MacOS/HWPRequestFix | grep -qx x86_64
+
+      - name: Package kext
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            Build/HWPRequestFix.kext HWPRequestFix-13950HX.kext.zip
+          shasum -a 256 HWPRequestFix-13950HX.kext.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HWPRequestFix-13950HX-kext
+          path: HWPRequestFix-13950HX.kext.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" \
+          HWPRequestFix-13950HX.kext.zip --clobber
